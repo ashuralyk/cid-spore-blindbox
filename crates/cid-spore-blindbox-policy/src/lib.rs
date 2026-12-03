@@ -1,8 +1,8 @@
-//! Spore 盲盒 Process 的政策（Process 自有，不进入 CID lock）。
+//! Policy for the Spore blindbox Process (Process-owned, not inserted into CID lock).
 //!
-//! 第一版：指定 OutPoint 的预铸造库存转移；纯 CKB Intention；
-//! 货款打到写死的金库 lock；filter 不查询盒子是否 live，也不把
-//! 「盒子已 spent」判成 reason 4–7。
+//! Version 1: pre-minted inventory transfer by specified OutPoint; pure CKB Intention;
+//! payment goes to a hardcoded treasury lock; filter does not query whether the box is live, nor does it
+//! classify "box already spent" as reason 4–7.
 
 #![no_std]
 
@@ -20,24 +20,24 @@ use cid_intention_filter::{
 };
 use cid_protocol::{CidArgs, CodecError, Script, XUDT_AMOUNT_LEN};
 
-/// 本 Process 的 CKB Intention 最低容量：600 CKB。协议本身没有统一地板。
+/// Minimum capacity for CKB Intention of this Process: 600 CKB. The protocol itself has no universal floor.
 // Process-owned floor, not a CID protocol constant. Occupied capacity follows
 // the consensus molecule size (`occupied_shannons`), which is larger than a
 // raw args-length estimate. 600 CKB still covers an ordinary CKB Intention.
 pub const MIN_DEPOSIT_CAPACITY: u64 = 600_0000_0000;
 
-/// 与 testnet `min_fee_rate` 对齐的费率（shannons / kB）。
+/// Fee rate aligned with testnet `min_fee_rate` (shannons / kB).
 pub const FEE_RATE: u64 = 1000;
 
-/// 库存 salt 前缀，后接状态 TYPE_ID script hash 和最低成交价。
+/// Inventory salt prefix, followed by state TYPE_ID script hash and minimum price.
 pub const INVENTORY_SALT: &[u8] = b"inv";
-/// 可补资状态的 salt 前缀，后接出资人的 lock script hash。
+/// Top-up state salt prefix, followed by the funder's lock script hash.
 pub const TOP_UP_SALT: &[u8] = b"topup";
 
-/// 支持的 Spore cell data 总长度，含 Molecule 头和字段。
+/// Supported total length of Spore cell data, including Molecule headers and fields.
 pub const MAX_SPORE_DATA_LEN: usize = 128 * 1024;
 
-/// filter 在分子解码前拒绝过长的 CID lock args，避免单个 Intention 把整桶 filter 撑爆。
+/// filter rejects overly long CID lock args before molecule decoding, to avoid a single Intention exhausting the entire filter bucket.
 pub const MAX_INTENTION_LOCK_ARGS_LEN: usize = 2048;
 
 /// Published testnet CID v0.1.4 executable data hash, from the pinned deployment manifest.
@@ -46,42 +46,42 @@ pub const CID_V0_1_4_DATA_HASH: [u8; 32] = [
     0x62, 0x85, 0xc5, 0xdc, 0xc8, 0xb3, 0x25, 0x35, 0x05, 0x43, 0x2d, 0x05, 0xaa, 0x11, 0xe2, 0xa4,
 ];
 
-/// Testnet Spore type 脚本 data hash（`hash_type = data1`）。
-/// 部署前请再对一次 <https://docs.nervos.org/docs/ecosystem-scripts/spore-protocol>。
+/// Testnet Spore type script data hash (`hash_type = data1`).
+/// Please verify once more before deployment at <https://docs.nervos.org/docs/ecosystem-scripts/spore-protocol>.
 pub const SPORE_TYPE_CODE_HASH_TESTNET: [u8; 32] = [
     0x68, 0x5a, 0x60, 0x21, 0x93, 0x09, 0x02, 0x9d, 0x01, 0x31, 0x03, 0x11, 0xdb, 0xa9, 0x53, 0xd6,
     0x70, 0x29, 0x17, 0x0c, 0xa4, 0x84, 0x8a, 0x4f, 0xf6, 0x38, 0xe5, 0x70, 0x02, 0x13, 0x0a, 0x0d,
 ];
 
-/// Mainnet Spore type 脚本 data hash（`hash_type = data1`）。
+/// Mainnet Spore type script data hash (`hash_type = data1`).
 pub const SPORE_TYPE_CODE_HASH_MAINNET: [u8; 32] = [
     0x4a, 0x4d, 0xce, 0x1d, 0xf3, 0xdf, 0xff, 0xf7, 0xf8, 0xb2, 0xcd, 0x7d, 0xff, 0x73, 0x03, 0xdf,
     0x3b, 0x61, 0x50, 0xc9, 0x78, 0x8c, 0xb7, 0x5d, 0xcf, 0x67, 0x47, 0x24, 0x71, 0x32, 0xb9, 0xf5,
 ];
 
-/// Testnet Spore 代码 cell（0.2.2-beta.2，2026-11-25 重部署，data hash 不变）。
-/// `dep_type = code`。来源：spore-contract `docs/VERSIONS.md` 的 Current deployment。
+/// Testnet Spore code cell (0.2.2-beta.2, redeployed 2026-11-25, data hash unchanged).
+/// `dep_type = code`. Source: spore-contract `docs/VERSIONS.md` Current deployment.
 pub const SPORE_TESTNET_DEP_TX_HASH: [u8; 32] = [
     0xe7, 0x1e, 0x3d, 0x37, 0x8a, 0xb5, 0x89, 0x68, 0x5c, 0xaf, 0xb9, 0xea, 0x7d, 0xa6, 0xbd, 0x42,
     0xc9, 0xb0, 0xb7, 0x70, 0x01, 0x6d, 0x32, 0xb7, 0x27, 0xa1, 0xe4, 0x11, 0x8a, 0xc8, 0xd6, 0x80,
 ];
 pub const SPORE_TESTNET_DEP_INDEX: u32 = 0;
 
-/// Mainnet Spore 代码 cell（0.2.2-beta.1）。`dep_type = code`。
+/// Mainnet Spore code cell (0.2.2-beta.1). `dep_type = code`.
 pub const SPORE_MAINNET_DEP_TX_HASH: [u8; 32] = [
     0x96, 0xb1, 0x98, 0xfb, 0x5d, 0xdb, 0xd1, 0xee, 0xd5, 0x7e, 0xd6, 0x67, 0x06, 0x8f, 0x1f, 0x1e,
     0x55, 0xd0, 0x79, 0x07, 0xb4, 0xc0, 0xdb, 0xd3, 0x86, 0x75, 0xa6, 0x9e, 0xa1, 0xb6, 0x98, 0x24,
 ];
 pub const SPORE_MAINNET_DEP_INDEX: u32 = 0;
 
-/// Spore type 代码 cell 的 outpoint。assemble 在 draft 没带时补上这一格。
+/// Outpoint of the Spore type code cell. assemble adds this entry when draft does not include it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SporeCodeDep {
     pub tx_hash: [u8; 32],
     pub index: u32,
 }
 
-/// 按盒子 type 的 code hash 选择 testnet 或 mainnet 代码 cell。未知 hash 返回 `None`。
+/// Choose testnet or mainnet code cell based on the box type's code hash. Returns `None` for unknown hash.
 pub fn spore_code_dep(type_code_hash: &[u8]) -> Option<SporeCodeDep> {
     if type_code_hash == SPORE_TYPE_CODE_HASH_TESTNET {
         Some(SporeCodeDep {
@@ -98,11 +98,11 @@ pub fn spore_code_dep(type_code_hash: &[u8]) -> Option<SporeCodeDep> {
     }
 }
 
-/// 共识 occupied，与 `CellOutput::occupied_capacity` 相同。
+/// Consensus occupied, same as `CellOutput::occupied_capacity`.
 ///
-/// 容量字段 8 字节 + data 长度 + lock（32 + 1 + args）+ 可选 type（32 + 1 + args）。
-/// 不把 molecule 表头算进去；CKB 的 occupied 检查用的就是这个数。
-/// `type_args_len = None` 表示没有 type script。
+/// Capacity field 8 bytes + data length + lock (32 + 1 + args) + optional type (32 + 1 + args).
+/// The molecule table header is not counted; CKB's occupied check uses this number.
+/// `type_args_len = None` means there is no type script.
 pub fn occupied_shannons(
     lock_args_len: usize,
     type_args_len: Option<usize>,
@@ -119,7 +119,7 @@ pub fn occupied_shannons(
     (bytes as u64).saturating_mul(100_000_000)
 }
 
-/// 写死的演示金库 lock。真实使用前必须改成运营方自己的 Script 并重新编译。
+/// Hardcoded demonstration treasury lock. Must be changed to the operator's own Script and recompiled before real use.
 pub fn treasury_lock() -> Script {
     Script {
         code_hash: [0x71; 32],
@@ -128,8 +128,8 @@ pub fn treasury_lock() -> Script {
     }
 }
 
-/// CKB `FeeRate(FEE_RATE).fee(serialized_size_in_block)`，
-/// 其中 `serialized_size_in_block = molecule_len + 4`。
+/// CKB `FeeRate(FEE_RATE).fee(serialized_size_in_block)`,
+/// where `serialized_size_in_block = molecule_len + 4`.
 #[inline]
 pub fn fee_from_tx_molecule_len(molecule_len: u64) -> u64 {
     let weight = molecule_len.saturating_add(4);
@@ -158,7 +158,7 @@ fn is_cid_beneficiary(beneficiary: &Script, intention_lock: &Script) -> bool {
             || (beneficiary_uses_data_hash && is_data_hash_type(intention_lock.hash_type)))
 }
 
-/// 官方 Spore type（testnet 或 mainnet data1）。
+/// Official Spore type (testnet or mainnet data1).
 #[inline]
 pub fn is_spore_type(code_hash: &[u8], hash_type: u8) -> bool {
     hash_type == cid_protocol::SCRIPT_HASH_TYPE_DATA1
@@ -169,8 +169,8 @@ pub fn is_spore_type(code_hash: &[u8], hash_type: u8) -> bool {
 pub const PROCESS_LOCK_CID_CODE_HASH_LEN: usize = 32;
 pub const PROCESS_LOCK_ARGS_MIN_LEN: usize = PROCESS_LOCK_CID_CODE_HASH_LEN + 1;
 
-/// 与官方后端登记约定一致的 Process lock args：
-/// `cid_code_hash[32] || cid_hash_type[1] || instance_salt[0..]`。
+/// Process lock args consistent with the official backend registration convention:
+/// `cid_code_hash[32] || cid_hash_type[1] || instance_salt[0..]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessLockArgs {
     pub cid_code_hash: [u8; 32],
@@ -284,7 +284,7 @@ impl ProcessLockArgs {
     }
 }
 
-/// Intention payload：受益人 Script + 目标盲盒 OutPoint。
+/// Intention payload: beneficiary Script + target blindbox OutPoint.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 pub struct BoxOutPoint {
     pub tx_hash: [u8; 32],
@@ -307,7 +307,7 @@ impl BlindboxPayload {
     }
 }
 
-/// 库存盒子是否满足转移前提（不检查是否 live，那是 assemble 的 HostQuery）。
+/// Whether the inventory box satisfies the transfer prerequisite (does not check if it is live; that is assemble's HostQuery).
 pub fn classify_box_cell(
     lock: &Script,
     type_script: Option<TypeRef>,
@@ -351,7 +351,7 @@ pub enum BoxCellError {
     DataTooLarge,
 }
 
-/// 只根据 Intention 自身做业务分类。不查询目标 OutPoint 是否 live。
+/// Business classification based only on the Intention itself. Does not query whether the target OutPoint is live.
 pub fn classify_intention(
     lock: &Script,
     capacity: u64,
@@ -387,7 +387,7 @@ pub fn classify_intention(
             }
         }
         Some(_) => {
-            // 第一版只收纯 CKB。xUDT / Spore 都算不支持的 Intention 资产。
+            // Version 1 only accepts pure CKB. xUDT / Spore are both treated as unsupported Intention assets.
             let _ = XUDT_AMOUNT_LEN;
             return FILTER_UNSUPPORTED_ASSET;
         }
@@ -396,7 +396,7 @@ pub fn classify_intention(
     FILTER_ACCEPTED
 }
 
-/// 货款必须原样到达写死金库（无 type、空 data、容量等于 Intention）。
+/// Payment must arrive at the hardcoded treasury unchanged (no type, empty data, capacity equal to Intention).
 pub fn payment_matches_treasury(
     lock: &Script,
     capacity: u64,
@@ -411,7 +411,7 @@ pub fn payment_matches_treasury(
 /// The third field is type args (Spore ID). Code hash + hash_type alone is not enough.
 pub type TypeRef<'a> = (&'a [u8; 32], u8, &'a [u8]);
 
-/// Spore 转移：除 lock 改为受益人外，type（含 args / Spore ID）、data、capacity 必须不变。
+/// Spore transfer: except for lock changing to beneficiary, type (including args / Spore ID), data, capacity must remain unchanged.
 #[allow(clippy::too_many_arguments)]
 pub fn spore_transfer_matches(
     out_lock: &Script,
@@ -510,7 +510,7 @@ mod tests {
 
     #[test]
     fn filter_accepts_even_if_box_outpoint_looks_spent() {
-        // filter 不看 live。任意 OutPoint 只要能解码就可能被接受。
+        // filter does not check live. Any OutPoint that can be decoded may be accepted.
         let mut p = payload();
         p.box_out_point.tx_hash = [0xFF; 32];
         let lock = lock_for([0xA1; 32], p);

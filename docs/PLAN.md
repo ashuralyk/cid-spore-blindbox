@@ -1,6 +1,6 @@
 # CID 官方案例：Spore 盲盒（实现方案）
 
-> 本文记录初版设计。当前库存参数、最低成交价、状态补资交易和部署要求见 [README](../README.md#process-怎么锁库存怎么收货款)。
+> 本文记录初版设计。当前库存参数、最低成交价、状态补资交易和部署要求见 [README](../README.md#how-process-locks-inventory-and-collects-payment)。
 >
 > 视角：一名独立 Dapp 开发者，站在 CID 框架协议之上做自己的应用。
 > 不改 CID lock，不改官方 keyless 后端的协议行为，只写自己的 Process、Intention 构造和 Dapp。

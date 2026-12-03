@@ -1,217 +1,217 @@
-# CID Spore 盲盒（官方案例 v1）
+# CID Spore Blindbox (Official Example v1)
 
-这是一份给**独立 Dapp 开发者**看的案例：在不改 CID lock、也不改官方 keyless 后端协议行为的前提下，怎么用 CID 框架做一版「指定盒子开箱」。
+This is an example for **independent Dapp developers**: how to use the CID framework to implement a "specified box opening" version without modifying the CID lock or the official keyless backend protocol behavior.
 
-仓库依赖 CID 合约 **v0.1.4**（`b2d01e0`）。这里只提供一个自定义 Process 和它的政策库，**不会**替换 `cid_process_example`，也**不会**改 `deployment/` 或 CID lock 二进制。
+The repository depends on CID contracts **v0.1.4** (`b2d01e0`). It only provides a custom Process and its policy library. It will **not** replace `cid_process_example`, nor will it modify `deployment/` or the CID lock binary.
 
-## 先把边界说清楚
+## Scope
 
-第一版做的是：
+Version 1 does:
 
-- 运营方**预先铸造**一批 Spore，作为库存。
-- 用户的 Intention 只锁**纯 CKB**（无 type、data 为空），payload 里写明受益人，以及要开的那一个盒子的 OutPoint。
-- 同一笔 digest 交易里，自定义 Process 把这个 Spore 转给受益人，把货款打到政策里写死的金库 lock，并重建 Process 状态。
+- Operators **pre-mint** a batch of Spores as inventory.
+- User Intention locks **pure CKB only** (no type, empty data), with payload specifying the beneficiary and the OutPoint of the specific box to open.
+- In the same digest transaction, the custom Process transfers this Spore to the beneficiary, pays the funds to the treasury lock hardcoded in the policy, and rebuilds the Process state.
 
-第一版**不是**：
+Version 1 does **not**:
 
-- 随机盲抽，也不是后端当时决定开哪一个。
-- 在 digest 里现场 mint 新的 Spore。
-- 把 Spore 锁进 CID lock。Spore 有自己的 type 和内容 data，CID lock 不认这种资产（花费时会走 exit 29）。
-- 盒子已经被别人花掉时，自动把用户的 CKB 退回去。
+- Random blind draw, nor does the backend decide which one to open at the time.
+- Mint new Spores on-the-fly in digest.
+- Lock Spores into CID lock. Spores have their own type and content data, which CID lock does not recognize as assets (spending would exit with code 29).
+- Automatically refund the user's CKB when the box has already been spent by someone else.
 
-官方教程不能示范「可被操纵的抽取」。所以这是**定点开箱**：用户指定 OutPoint，链上规则按这个 OutPoint 执行。
+Official tutorials cannot demonstrate operator-manipulable draws. Therefore, this is **specified box opening**: the user specifies the OutPoint, and the on-chain rules execute according to this OutPoint.
 
-## 用户锁进去的是什么
+## What Users Lock In
 
-Intention 的 lock 仍是官方 CID lock，args 为：
+The Intention lock is still the official CID lock, with args:
 
 ```text
 process_type_hash[32] || molecule(CidEntry { version, user_lock, payload })
 ```
 
-`process_type_hash` 必须等于本案例 Process **状态 cell** 的 TYPE_ID script hash（也就是这个实例的身份）。payload 对 CID 本身是不透明的，由本案例 Process 解析。
+`process_type_hash` must equal the TYPE_ID script hash of this example Process **state cell** (i.e., this instance's identity). The payload is opaque to CID itself and is parsed by this example Process.
 
-payload 的 molecule 布局（见 `crates/cid-spore-blindbox-policy` 的 `BlindboxPayload`）是：
+The payload's molecule layout (see `BlindboxPayload` in `crates/cid-spore-blindbox-policy`) is:
 
-1. 受益人 `Script`（开箱后 Spore 转到这个 lock）
-2. 目标盒子 `OutPoint`（`tx_hash` + `index`）
+1. Beneficiary `Script` (the lock to which the Spore is transferred after opening)
+2. Target box `OutPoint` (`tx_hash` + `index`)
 
-受益人应使用能花费 Spore 的钱包 lock。Process 拒绝订单使用的 CID lock 作为受益人，也拒绝已公布的 testnet CID v0.1.4 二进制的 `data`、`data1` 和 `data2` 别名。这些地址会在 filter 被判为 reason 6，assemble 和链上校验也会拒绝。
+The beneficiary should use a wallet lock capable of spending Spore. The Process rejects orders that use the CID lock as beneficiary, and also rejects the published testnet CID v0.1.4 binary's `data`, `data1`, and `data2` aliases. These addresses will be classified as reason 6 in filter, and assemble and on-chain verification will also reject them.
 
-官方 CID CLI 目前只能写「受益人 Script」这一种 payload，**组不出**本案例的 payload。Dapp 需要自己编码 Intention，不要把未合并的合约 CLI 改动当成已经可用。
+The official CID CLI currently can only write payloads with just "beneficiary Script" and **cannot construct** this example's payload. Dapps need to encode Intentions themselves; do not treat unmerged contract CLI changes as already available.
 
-资产限制：
+Asset restrictions:
 
-- 只接受无 type、data 为空的纯 CKB。600 CKB 是 filter 的预检查下限。最终成交价还要满足下文的库存规则。
-- xUDT、带 type 的 cell、data 非空的 CKB，都会被 filter 判为不受支持。它们**不会**因为「盒子不在」而走退款。
+- Only accepts pure CKB with no type and empty data. 600 CKB is filter's pre-check lower limit. The final transaction price must also satisfy the inventory rules described below.
+- xUDT, cells with type, CKB with non-empty data will all be classified as unsupported by filter. These Intentions are rejected as unsupported assets and do **not** proceed to box availability checks or use the spent-box refund path. See the Failure section for how these assets may be handled via DigestIncompatible.
 
-## Process 怎么锁库存、怎么收货款
+## How Process Locks Inventory and Collects Payment
 
-Process 状态 cell：
+Process state cell:
 
-- lock = 本案例 Process 合约（code Type ID，`hash_type=type`）
-- type = 内置 TYPE_ID
-- lock args 与官方后端约定一致：`cid_code_hash[32] || cid_hash_type[1] || instance_salt`
+- lock = this example Process contract (code Type ID, `hash_type=type`)
+- type = built-in TYPE_ID
+- lock args consistent with official backend conventions: `cid_code_hash[32] || cid_hash_type[1] || instance_salt`
 
-库存 Spore 使用同一个 Process 合约，lock args 使用以下布局。状态 cell 的 `instance_salt` 保留 `inv` 前缀给库存。
+Inventory Spores use the same Process contract with lock args using the following layout. The state cell's `instance_salt` reserves the `inv` prefix for inventory.
 
 ```text
 cid_code_hash[32] || cid_hash_type[1] || "inv" || state_type_hash[32] || minimum_price_le[8]
 ```
 
-`state_type_hash` 是状态 cell 的完整 TYPE_ID script hash，与 Intention 的 `process_type_hash` 相同。`minimum_price_le` 是运营方为该盒子设置的最低成交价，使用 shannons 的小端 `u64`。Rust 端可以用 `ProcessLockArgs::inventory(...).encode()` 生成完整 args。
+`state_type_hash` is the full TYPE_ID script hash of the state cell, which is the same as the Intention's `process_type_hash`. `minimum_price_le` is the minimum transaction price set by the operator for this box, using little-endian `u64` in shannons. On the Rust side, you can use `ProcessLockArgs::inventory(...).encode()` to generate the complete args.
 
-链上与 assemble 都要求付款至少达到 `max(600 CKB, minimum_price, 库存 cell 容量)`。库存的全部容量随 Spore 一起交割，运营方若希望获得正的净收入，应把溢价加在库存容量上。挂牌下限写入库存 lock 后固定。金库接收 Intention 的全部容量。Dapp 应在买家签字前读出目标库存的实例和最低成交价，按实际容量计算付款并展示总额。
+Both on-chain and assemble require payment to be at least `max(600 CKB, minimum_price, inventory cell capacity)`. The entire capacity of the inventory is delivered with the Spore. If operators want positive net revenue, they should add the premium to the inventory capacity. The listing floor is fixed after being written into the inventory lock. The treasury receives the entire capacity of the Intention. Dapps should read out the target inventory's instance and minimum price before the buyer signs, calculate the payment based on actual capacity, and display the total amount.
 
-旧版仅含 `inv` 的库存缺少实例和价格信息。本版本需要新的 Process 代码 Type ID、状态 cell 和按新格式锁定的库存。旧库存继续使用其原代码部署处理。
+Old inventory containing only `inv` lacks instance and price information. This version requires new Process code Type ID, state cell, and inventory locked in the new format. Old inventory continues to be processed by its original code deployment.
 
-这样 Process 在 digest 里可以自己花费库存，用户不必再签一次名。verify 只允许库存作为 Burn 被消耗，并且同一笔交易里必须有一次合法的状态 Transfer（TYPE_ID 连续、1→1 重建）。库存容量不计入交易费。
+This way, the Process can spend inventory itself in digest, and users do not need to sign again. verify only allows inventory to be consumed as Burn, and the same transaction must have exactly one valid state Transfer (TYPE_ID continuous, 1→1 rebuild). Inventory capacity is not counted toward transaction fee.
 
-货款打到政策函数 `treasury_lock()` 写死的 lock。仓库里的默认值只是演示：
+Payment goes to the lock hardcoded by the policy function `treasury_lock()`. The default value in the repository is just a demonstration:
 
 ```text
-code_hash = 0x71 重复 32 字节，hash_type = 1，args = "treasury"
+code_hash = 0x71 repeated 32 bytes, hash_type = 1, args = "treasury"
 ```
 
-正式收资金前，**必须改成你自己的金库 lock 并重新编译、部署 Process**。状态 cell 只出矿工费，货款不会并进状态容量。手续费按 `(molecule_len + 4) * FEE_RATE / 1000`，`FEE_RATE = 1000`。
+Before formally collecting funds, **you must change it to your own treasury lock and recompile and deploy the Process**. The state cell only pays miner fees; payment is not merged into state capacity. The fee is calculated as `(molecule_len + 4) * FEE_RATE / 1000`, where `FEE_RATE = 1000`.
 
-Spore 转移只改 lock，type、data、capacity 保持不变。库存的完整 cell data 上限是 128 KiB，包括 Molecule 头、内容类型、内容和可选 Cluster ID。CI 使用真实 CID 和 Spore 脚本验证此上限。
+Spore transfer only changes the lock; type, data, and capacity remain unchanged. The maximum cell data for inventory is 128 KiB, including Molecule headers, content type, content, and optional Cluster ID. CI verifies this limit using real CID and Spore scripts.
 
-### 给状态 cell 补充手续费余额
+### Topping Up the State Cell Fee Budget
 
-创建状态 cell 时，可把 `instance_salt` 编码为 `"topup" || funder_lock_hash[32] || instance_suffix`。其中 `funder_lock_hash` 是运营方出资 lock 的完整 script hash，后缀可为空。用官方 `create-process` 时可以把这段字节的十六进制写入请求的 `process_lock_salt`，状态 data 可保持为空。
+When creating the state cell, you can encode `instance_salt` as `"topup" || funder_lock_hash[32] || instance_suffix`. Where `funder_lock_hash` is the full script hash of the operator's funding lock, and the suffix can be empty. When using the official `create-process`, you can write this segment of bytes in hexadecimal into the request's `process_lock_salt`, and state data can remain empty.
 
-补资交易花费当前状态 cell 和一个由该 lock 控制的纯 CKB 输入，重建同一个状态并提高其容量。可加一个同出资 lock 的纯 CKB 找零输出，容量差支付矿工费。运营方按自己的 lock 规则授权出资输入，并添加所需的 cell deps。补资后，daemon 根据原 TYPE_ID 查找新的状态 OutPoint。建议在接受新订单前检查状态余额是否足够支付该笔 digest 的手续费。
+The top-up transaction spends the current state cell and a pure CKB input controlled by that lock, rebuilding the same state and increasing its capacity. You can add one pure CKB change output of the same funding lock, with the capacity difference paying miner fees. The operator authorizes the funding input according to their own lock rules and adds the required cell deps. After top-up, the daemon finds the new state OutPoint based on the original TYPE_ID. It is recommended to check whether the state balance is sufficient to pay the digest fee for this transaction before accepting new orders.
 
 ## filter / assemble / verify
 
-三个 SSRI 入口的分工如下。
+The division of labor for the three SSRI entry points is as follows.
 
 ### `Process.batch`
 
-固定返回 `(1, 1)`。第一版一次只开一个盒子。
+Always returns `(1, 1)`. Version 1 only opens one box at a time.
 
 ### `Process.filter`
 
-只看请求里已经打包进来的 Intention cell，**不**做 HostQuery，也**不**去链上问这个 OutPoint 还在不在。
+Only looks at the Intention cell already included in the request. Does **not** perform HostQuery, nor does it go on-chain to ask whether this OutPoint still exists.
 
-| reason | 含义 | 后端会怎样 |
+| reason | meaning | what the backend will do |
 | --- | --- | --- |
-| 0 | 形态合法，接受 | 进入 assemble |
-| 1 | 请求本身坏了 | 记日志，Intention 继续留着，不退款 |
-| 4 | 和本 Process 无关等 | 可走 DigestIncompatible 自动退款 |
-| 5 | 低于最低存款 | 可走自动退款 |
-| 6 | payload 解不开 / 字段不合法 | 可走自动退款 |
+| 0 | Valid form, accepted | Enter assemble |
+| 1 | Request itself is broken | Log, keep Intention, no refund |
+| 4 | Unrelated to this Process, etc. | Can go through DigestIncompatible automatic refund |
+| 5 | Below minimum deposit | Can go through automatic refund |
+| 6 | Payload cannot be decoded / fields invalid | Can go through automatic refund |
 
-**没有 reason 7，也不会把「盒子已被花费」写成 4–7。** 一份形态正确、只是目标 OutPoint 已经不在的 Intention，filter 仍然给 0。这是第一版的明确决策：不为查活盒子去给 filter 加 HostQuery。lock args 超过 2048 字节会在解码前被判为 reason 6，避免单个超大 payload 把整桶 filter 撑爆。
+**There is no reason 7, nor will "box already spent" be written as 4–7.** An Intention with correct form but whose target OutPoint no longer exists will still be given 0 by filter. This is a deliberate decision for version 1: not to add HostQuery to filter just to check for live boxes. Lock args exceeding 2048 bytes will be classified as reason 6 before decoding, to avoid a single oversized payload exhausting the entire filter bucket.
 
 ### `Process.assemble`
 
-组交易时才会用 HostQuery 去取目标盒子。
+HostQuery is only used when assembling the transaction to fetch the target box.
 
-成功时交易形态是：
+On success, the transaction shape is:
 
-- 输入：Intention + Process 状态 + 该库存 Spore
-- 输出：重建后的状态（扣掉手续费）+ 货款（Intention 的全部 CKB，无 type、data 为空）到金库 + Spore（只改 lock 为受益人）。第一版 verify 要求整笔交易恰好 3 个输出，避免两笔 digest 共用一笔货款。
-- witness：Intention 和状态为空；库存输入为官方 Spore 0.2.2 所需的 CoBuild `WitnessLayout::SighashAll`，里面带 `TransferSpore`（spore_id、from=库存 lock、to=受益人 lock）。没有这个 action，主网和测试网上的 Spore type 都会拒绝交易。
-- cell_deps 从 draft 拷贝，并且 **assemble 会补上 Spore 代码 cell**（按盒子的 code hash 选 testnet 或 mainnet，`dep_type=code`）。draft 里已经有同一个 outpoint 且 `dep_type=code` 时不重复插入。testnet 当前代码 cell 为 `0xe71e3d378ab589685cafb9ea7da6bd42c9b0b770016d32b727a1e4118ac8d680` index 0（2026-11-25 重部署，code_hash 不变），mainnet 为 `0x96b198fb5ddbd1eed57ed667068f1f1e55d07907b4c0dbd38675a69ea1b69824` index 0。部署前再核对 [VERSIONS.md](https://github.com/sporeprotocol/spore-contract/blob/master/docs/VERSIONS.md)。
+- Inputs: Intention + Process state + that inventory Spore
+- Outputs: rebuilt state (fee deducted) + payment (entire CKB of Intention, no type, empty data) to treasury + Spore (only lock changed to beneficiary). Version 1 verify requires exactly 3 outputs for the entire transaction, to avoid two digests sharing one payment.
+- witness: Intention and state are empty; inventory input has the CoBuild `WitnessLayout::SighashAll` required by official Spore 0.2.2, containing `TransferSpore` (spore_id, from=inventory lock, to=beneficiary lock). Without this action, Spore type on both mainnet and testnet will reject the transaction.
+- cell_deps copied from draft, and **assemble will add the Spore code cell** (choosing testnet or mainnet based on the box's code hash, `dep_type=code`). If draft already has the same outpoint with `dep_type=code`, it will not be inserted again. Testnet current code cell is `0xe71e3d378ab589685cafb9ea7da6bd42c9b0b770016d32b727a1e4118ac8d680` index 0 (redeployed 2026-11-25, code_hash unchanged), mainnet is `0x96b198fb5ddbd1eed57ed667068f1f1e55d07907b4c0dbd38675a69ea1b69824` index 0. Verify again before deployment with [VERSIONS.md](https://github.com/sporeprotocol/spore-contract/blob/master/docs/VERSIONS.md).
 
-目标盒子查询失败时返回 exit 42（`BoxNotLive`），草稿输入查询失败时返回 exit 36（`HostQueryFailed`）。exit 42 也可能由 RPC 查询故障触发，Dapp 应独立查询库存是否仍 live。付款低于库存 lock 中的挂牌下限或库存 cell 容量时返回 exit 33。以上组装失败都保留用户的 Intention，超时后可由用户授权 `TimeoutBurn`。
+When target box query fails, it returns exit 42 (`BoxNotLive`); when draft input query fails, it returns exit 36 (`HostQueryFailed`). Exit 42 can also be triggered by RPC query failure; Dapps should independently query whether the inventory is still live. When payment is below the listing floor or inventory cell capacity in the inventory lock, it returns exit 33. All of the above assembly failures preserve the user's Intention, which can be authorized for `TimeoutBurn` after timeout.
 
-若受益人 lock 的 args 比库存 lock 更长，Spore 输出的 occupied 可能超过原盒子容量。assemble 会因此失败（`CapacityInsufficient` / 37），同样不自动退款。运营方预铸库存时应给盒子留出足够容量，或限制受益人脚本长度。
+If the beneficiary lock's args are longer than the inventory lock, the Spore output's occupied may exceed the original box capacity. assemble will fail because of this (`CapacityInsufficient` / 37), also without automatic refund. Operators should reserve enough capacity for boxes when pre-minting inventory, or limit beneficiary script length.
 
-### 链上 `verify`
+### On-chain `verify`
 
-链上校验绑定库存的状态 TYPE_ID、订单指定的 OutPoint、付款和 Spore 输出。库存离开原 lock 时，必须同时完成该实例的有效 digest。CKB 在创建库存输出时不执行库存 lock，运营方应在入库前检查数据大小、Spore 版本、成交价和库存参数。状态 TYPE_ID 只能留在对应的状态 lock 上。输出容量至少要覆盖 CKB occupied。
+On-chain verification binds the inventory's state TYPE_ID, the OutPoint specified by the order, payment, and Spore output. When inventory leaves its original lock, it must simultaneously complete a valid digest for that instance. CKB does not execute inventory lock when creating inventory outputs, so operators should check data size, Spore version, transaction price, and inventory parameters before warehousing. The state TYPE_ID can only remain on the corresponding state lock. Output capacity must at least cover CKB occupied.
 
-## 怎么用自建的官方 daemon 注册
+## How to Register with Self-Hosted Official Daemon
 
-不要默认官方公开 daemon 会接受第三方注册。第一版的开发者应**自己跑一份**官方后端（`ckb-cid-backend-server`，协议行为以 `main` / `c13d0de` 为准），把这个 Process 注册进去。后端始终是 keyless 的：不持有用户或运营方私钥，也不替你签名 Intention。
+Do not assume the official public daemon will accept third-party registrations. Version 1 developers should **run their own** official backend (`ckb-cid-backend-server`, protocol behavior as of `main` / `c13d0de`), and register this Process into it. The backend is always keyless: it does not hold user or operator private keys, nor does it sign Intentions for you.
 
-建议步骤（部署和链上广播不在本仓库范围内，需你自行完成）：
+Recommended steps (deployment and on-chain broadcasting are not in the scope of this repository; you need to complete them yourself):
 
-1. 按 CID v0.1.4 的方式部署本案例 Process 代码 cell（新的 code Type ID，不要覆盖已有 `cid_process_example`）。
-2. 创建 Process 状态 cell，把 lock 指向该 code Type ID，type 设为 TYPE_ID，args 绑定 CID 部署。需要补资时按上文配置出资 lock hash。
-3. 把预铸的 Spore 转到库存 lock，编码状态 TYPE_ID script hash 和每盒最低成交价。
-4. 启动官方 daemon。testnet 可参考其后端仓库的 `examples/cid.testnet.toml`。官方示例配置里通常只有 xUDT，没有 Spore。assemble 会在漏配时自己补上 Spore 代码 cell；静态 `[[cell_deps]]` 里再写一份也可以，同一个 outpoint 不会插两次。
-5. 把状态身份和代码 Type ID 登记到本机 registry（默认需打开 `observe.api_bind`，一般为回环地址）：
+1. Deploy this example Process code cell according to CID v0.1.4 (new code Type ID, do not overwrite existing `cid_process_example`).
+2. Create Process state cell, with lock pointing to that code Type ID, type set to TYPE_ID, args bound to CID deployment. If top-up is needed, configure the funder lock hash according to the above.
+3. Transfer pre-minted Spores to inventory lock, encoding state TYPE_ID script hash and minimum price per box.
+4. Start the official daemon. For testnet, refer to `examples/cid.testnet.toml` in its backend repository. Official example configurations usually only have xUDT, not Spore. assemble will add the Spore code cell itself when missing; writing another copy in static `[[cell_deps]]` is also fine; the same outpoint will not be inserted twice.
+5. Register the state identity and code Type ID to the local registry (requires enabling `observe.api_bind`, usually loopback address):
 
 ```bash
 curl -sS -X POST http://127.0.0.1:9101/v1/processes \
   -H 'Content-Type: application/json' \
   -d '{
-    "identity_type_id_args": "0x<状态 cell 的 TYPE_ID args，32 字节>",
-    "identity_type_id": "0x<可选，完整 type-script hash>",
-    "code_type_id_args": "0x<本案例 Process 代码 cell 的 TYPE_ID args，32 字节>",
-    "code_type_id": "0x<可选，完整 type-script hash>"
+    "identity_type_id_args": "0x<state cell TYPE_ID args, 32 bytes>",
+    "identity_type_id": "0x<optional, full type-script hash>",
+    "code_type_id_args": "0x<this example Process code cell TYPE_ID args, 32 bytes>",
+    "code_type_id": "0x<optional, full type-script hash>"
   }'
 ```
 
-6. Dapp 自行编码 Intention 并上链。daemon 扫描到后走 filter → assemble → 提交。确认深度默认 24。
+6. Dapp encodes Intention itself and broadcasts on-chain. After the daemon scans it, it goes through filter → assemble → submit. Default confirmation depth is 24.
 
-Spore 的 code_hash 请在真正部署前再核对 [官方 Deployed Info](https://docs.spore.pro)。政策库里的 testnet / mainnet 常量只是编写时的记录。
+For Spore's code_hash, verify again before actual deployment with [official Deployed Info](https://docs.spore.pro). Testnet / mainnet constants in the policy library are just records at the time of writing.
 
-## 失败、退款和超时
+## Failure, Refund, and Timeout
 
-能花掉这笔 Intention 的路径仍然只有 CID 的三条：
+The only paths that can spend this Intention are still CID's three:
 
-- **digest_ok**：盒子还在，Process 配对成功，Spore 交给受益人，货款进金库。
-- **DigestIncompatible** 由 CID lock 根据交易形态校验。官方 daemon 在 filter 给出 reason 4–7 时尝试提交这类自动退款交易。
-- **TimeoutBurn**：10800 个块之后，由用户自己授权，按原额取回。
+- **digest_ok**: Box still exists, Process pairing succeeds, Spore given to beneficiary, payment enters treasury.
+- **DigestIncompatible** verified by CID lock according to transaction shape. Official daemon attempts to submit this type of automatic refund transaction when filter gives reason 4–7.
+- **TimeoutBurn**: After 10800 blocks, authorized by the user themselves, to retrieve the original amount.
 
-因此：
+Therefore:
 
-- payload 解不开或存款低于全局 600 CKB 下限时，filter 给出 reason 6 或 5。盒子特定的付款下限由 assemble 和链上校验检查。**reason 4–7 只决定官方 daemon 会不会尝试提交 DigestIncompatible 退款交易**；链上是否退得成，仍由 CID lock 自己的规则决定。CID 认纯 CKB，以及数量合法的标准 xUDT。第一版 Process 本身只接受纯 CKB，所以 reason 5/6 这条路径退的是 CKB。
-- 资产形态不对：filter 给出 reason 4，daemon 仍可能尝试退款。若误锁的是数量合法的标准 xUDT，CID **可以**把它退回 user_lock。若是 Spore 或 data 非空的未类型 cell 等 CID 不认的资产，退款和 TimeoutBurn 都花不掉，这类 Intention 等于锁死，Dapp 不应写成「会自动退回」。
-- 盒子已经被消耗时，filter 仍接受形态合法的 Intention（reason 0）。daemon 会记录组装失败并按有限预算尝试其他候选，没有可提交交易时可返回 `RetryLater`。如果链上确认盒子已被消耗且 Intention 仍 live，Dapp 可以显示「盒子已不可用，等待超时取回」，并显示该 Intention 上链高度加 10800 所得的超时高度。查询失败时应保留待确认状态。
+- When payload cannot be decoded or deposit is below the global 600 CKB floor, filter gives reason 6 or 5. Box-specific payment floor is checked by assemble and on-chain verification. **Reason 4–7 only determines whether the official daemon will attempt to submit DigestIncompatible refund transactions**; whether on-chain refund succeeds is still determined by CID lock's own rules. CID recognizes pure CKB and legal-quantity standard xUDT. Version 1 Process itself only accepts pure CKB, so reason 5/6 this path refunds CKB.
+- Wrong asset form: filter gives reason 4, daemon may still attempt refund. If the mistakenly locked asset is legal-quantity standard xUDT, CID **can** refund it to user_lock. If it is Spore or non-empty data untyped cell, etc., assets CID does not recognize, neither refund nor TimeoutBurn can spend them, and such Intentions are essentially locked forever. Dapps should not write as "will automatically refund."
+- When the box has already been consumed, filter still accepts Intentions with valid form (reason 0). Daemon will record assembly failure and try other candidates with limited budget, returning `RetryLater` when there is no submittable transaction. If on-chain confirmation that the box has been consumed and Intention is still live, Dapp can display "Box no longer available, waiting for timeout retrieval," and show the timeout height obtained by adding 10800 to the Intention's on-chain height. If query fails, pending state should be retained.
 
-### 观察路径（必做）
+### Observation Path (Must Do)
 
-对**同一个已经花掉的 OutPoint** 再付一笔合法 Intention，预期是：
+For **the same already-spent OutPoint**, paying another valid Intention, the expectation is:
 
-1. filter 返回 0（接受）；
-2. assemble 失败（盒子不在）；
-3. 这笔 CKB **不会**自动退回；
-4. 用户等到超时后，用 TimeoutBurn 取回。
+1. filter returns 0 (accepted);
+2. assemble fails (box not there);
+3. This CKB will **not** be automatically refunded;
+4. User waits until timeout, then uses TimeoutBurn to retrieve.
 
-集成测试 `guest_assemble_fails_when_box_is_not_live_and_is_not_a_filter_refund` 在本地覆盖前两步。后两步可以用自建 daemon 和测试链观察。
+Integration test `guest_assemble_fails_when_box_is_not_live_and_is_not_a_filter_refund` covers the first two steps locally. The last two steps can be observed with self-hosted daemon and test chain.
 
-## 构建与测试
+## Build and Test
 
-需要 Rust stable、`riscv64imac-unknown-none-elf`、以及可用于交叉编译的 clang（`scripts/find_clang` 会按 18…系统 clang 的顺序查找）。
+Requires Rust stable, `riscv64imac-unknown-none-elf`, and clang available for cross-compilation (`scripts/find_clang` will search in order of 18...system clang).
 
 ```bash
 make fmt
 make clippy
-cargo test            # 默认：政策与协议形态，不需要 ELF
-make build            # 编出 RISC-V ELF 到 build/release/
-make test             # 构建 ELF，运行主机、SSRI 和 CKB VM 测试
+cargo test            # Default: policy and protocol shape, does not need ELF
+make build            # Build RISC-V ELF to build/release/
+make test             # Build ELF, run host, SSRI, and CKB VM tests
 ```
 
-默认 `cargo test` 不会链接 RISC-V 合约。Guest 测试也可手动指定：
+Default `cargo test` will not link RISC-V contracts. Guest tests can also be manually specified:
 
 ```bash
-# 在仓库根目录执行；路径必须是绝对路径，或相对 *tests 包* 的位置。
+# Execute in repository root; path must be absolute, or relative to the *tests package* location.
 export CID_SPORE_BLINDBOX_PATH="$PWD/build/release/cid_spore_blindbox_process"
 cargo test --locked -p cid-spore-blindbox-tests --features vm -- --include-ignored
 ```
 
-本仓库不部署合约，不广播交易，也不在测试里花费 testnet。
+This repository does not deploy contracts, does not broadcast transactions, and does not spend testnet in tests.
 
-## 仓库结构
+## Repository Structure
 
-- `crates/cid-spore-blindbox-policy`：payload、库存 salt、金库 lock、filter 分类（无 HostQuery）
-- `contracts/cid_spore_blindbox_process`：SSRI Process 与链上 verify
-- `tests` 包含主机、SSRI 和 CKB VM 测试，以及匹配公开部署 data hash 的 CID 和 Spore 二进制
-- `docs/PLAN.md` 保存初版设计背景
+- `crates/cid-spore-blindbox-policy`: payload, inventory salt, treasury lock, filter classification (no HostQuery)
+- `contracts/cid_spore_blindbox_process`: SSRI Process and on-chain verify
+- `tests` contains host, SSRI, and CKB VM tests, as well as CID and Spore binaries matching public deployment data hashes
+- `docs/PLAN.md` preserves initial version design background
 
-## 第一版明确不做
+## Version 1 Explicitly Does Not Do
 
-随机开箱、digest 里 mint、自动查询盒子存活并退款、把 Spore 当作 Intention 资产、复用或原地替换 `cid_process_example`、改 CID lock / 官方后端协议。这些若要做，需要单独的 Process 政策，而不是悄悄改这一版。
+Random box opening, minting in digest, automatically querying box existence and refunding, treating Spore as Intention asset, reusing or in-place replacing `cid_process_example`, changing CID lock / official backend protocol. If these are to be done, they require separate Process policies, not quietly changing this version.
 
-带 mutant 参数的 `content-type` 需要额外的 extension cell dep。第一版不插入这些 dep，这类盒子会被 Spore type 脚本拒绝。普通没有 mutant 的内容（例如 `text/plain`）可以转移。Cluster 仍不参与 transfer。
+Content-type with mutant parameters requires additional extension cell dep. Version 1 does not insert these deps; such boxes will be rejected by Spore type script. Normal content without mutant (e.g., `text/plain`) can be transferred. Cluster still does not participate in transfer.
 
-CKB VM 集成测试把 `Process.assemble` 返回的原始交易交给 CKB 脚本验证器，执行真实 CID v0.1.4、状态和库存 Process lock、内置 TYPE_ID，以及 testnet Spore 0.2.2-beta.2。它校验两份部署二进制的 data hash，并测试 128 KiB 库存、货款和状态手续费。这组测试在本地执行，主网 Spore 二进制和真实 daemon 联调需另行验证。
+CKB VM integration tests submit the raw transaction returned by `Process.assemble` to CKB script verifier, executing real CID v0.1.4, state and inventory Process lock, built-in TYPE_ID, and testnet Spore 0.2.2-beta.2. It verifies two deployment binary data hashes and tests 128 KiB inventory, payment, and state fees. This set of tests runs locally; mainnet Spore binary and real daemon joint debugging require separate verification.
 
-- `tests/binaries/cid_testnet_v0.1.4` 对应 CID v0.1.4 的 testnet 部署记录。 [CID 部署记录](https://github.com/ashuralyk/ckb-common-intention-dispatcher/blob/b2d01e0a5a9760c8ee627633365aa98dd7a99859/deployment/testnet/ckb_common_intention_dispatcher.json)
-- `tests/binaries/spore_testnet_0.2.2-beta.2` 对应 Spore 0.2.2-beta.2 的 testnet 部署记录。 [Spore 部署记录](https://github.com/sporeprotocol/spore-contract/blob/master/docs/VERSIONS.md)
+- `tests/binaries/cid_testnet_v0.1.4` corresponds to CID v0.1.4 testnet deployment record. [CID deployment record](https://github.com/ashuralyk/ckb-common-intention-dispatcher/blob/b2d01e0a5a9760c8ee627633365aa98dd7a99859/deployment/testnet/ckb_common_intention_dispatcher.json)
+- `tests/binaries/spore_testnet_0.2.2-beta.2` corresponds to Spore 0.2.2-beta.2 testnet deployment record. [Spore deployment record](https://github.com/sporeprotocol/spore-contract/blob/master/docs/VERSIONS.md)

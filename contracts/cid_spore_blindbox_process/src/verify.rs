@@ -45,11 +45,11 @@ fn verify_process() -> Result<Option<&'static str>> {
     let args = our_process_lock_args()?;
     if args.is_inventory() {
         match this_script_pattern(ScriptPlace::Lock)? {
-            // CKB 只在输入上跑 lock。纯 Create（没有本 lock 的输入）链上不会执行到这里，
-            // 所以运营方可以把新 Spore 锁进库存。若这一组只有输出、脚本仍被调用，也允许。
+            // CKB only runs lock on inputs. Pure Create (no input with this lock) will not execute on-chain,
+            // so operators can lock new Spore into inventory. If this group has only outputs and the script is still called, that is also allowed.
             ScriptPattern::Create => Ok(None),
             ScriptPattern::Burn => verify_inventory_burn(),
-            // 库存 lock 不能原样转给另一个同 lock 输出；离开库存只能走 Burn（digest）。
+            // Inventory lock cannot be transferred as-is to another output with the same lock; leaving inventory can only go through Burn (digest).
             ScriptPattern::Transfer => Err(ProcessError::InventoryLock.into()),
         }
     } else {
@@ -172,7 +172,7 @@ fn verify_state_top_up(
     Ok(None)
 }
 
-/// 共识 occupied（与 assemble 相同）。容量等于 occupied 合法，低于则拒绝。
+/// Consensus occupied (same as assemble). Capacity equal to occupied is valid; below is rejected.
 fn require_output_covers_occupied(index: usize) -> Result<()> {
     let cell = load_cell(index, Source::Output).map_err(|_| ProcessError::ProcessPairInvalid)?;
     let data =
@@ -191,7 +191,7 @@ fn require_output_covers_occupied(index: usize) -> Result<()> {
     Ok(())
 }
 
-/// 手续费只统计状态 lock 组（非库存 salt）。库存组把 Spore 容量转给受益人，不能算进 tx fee。
+/// Fee only accounts for the state lock group (non-inventory salt). The inventory group transfers Spore capacity to the beneficiary and cannot be counted in tx fee.
 fn verify_state_fee_budget() -> Result<Option<&'static str>> {
     let input_indices = this_script_indices(Source::Input, ScriptPlace::Lock)?;
     let output_indices = this_script_indices(Source::Output, ScriptPlace::Lock)?;
@@ -321,7 +321,7 @@ fn forbid_type_id_on_non_process_outputs(our_type_hash: &[u8; 32]) -> Result<()>
                 if &hash == our_type_hash {
                     let lock = load_cell_lock(i, Source::Output)
                         .map_err(|_| ProcessError::ProcessPairInvalid)?;
-                    // 同一个 TYPE_ID 只能留在状态 lock 上，不能挂到库存或其它输出。
+                    // The same TYPE_ID can only remain on the state lock and cannot be attached to inventory or other outputs.
                     if lock.as_slice() != process_script.as_slice() {
                         return Err(ProcessError::TypeIdInvalid.into());
                     }
@@ -458,7 +458,7 @@ fn verify_digest_outputs() -> Result<Option<&'static str>> {
             Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
         }
     }
-    // assemble 只产出：状态、货款、Spore。禁止其它输出被用来分摊货款。
+    // assemble only produces: state, payment, Spore. No other outputs are allowed to share the payment.
     if output_count != 3 {
         return Err(ProcessError::ProcessPairInvalid.into());
     }
@@ -515,7 +515,7 @@ fn verify_digest_outputs() -> Result<Option<&'static str>> {
             Err(ckb_std::error::SysError::IndexOutOfBound) => break,
             Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
         };
-        // 只跳过重建后的那一个状态 cell。同 code hash 的库存输出不能混进来。
+        // Only skip the one rebuilt state cell. Inventory outputs with the same code hash must not be mixed in.
         if lock.as_slice() == process_script.as_slice() {
             continue;
         }
@@ -568,7 +568,7 @@ fn verify_digest_outputs() -> Result<Option<&'static str>> {
     Ok(None)
 }
 
-/// 库存 lock 组：只允许烧掉 payload 指定的那一个盒子，且同一笔交易里必须有唯一的状态 Transfer。
+/// Inventory lock group: only allows burning the one box specified by the payload, and the same transaction must have exactly one state Transfer.
 fn verify_inventory_burn() -> Result<Option<&'static str>> {
     let input_indices = this_script_indices(Source::Input, ScriptPlace::Lock)?;
     let output_indices = this_script_indices(Source::Output, ScriptPlace::Lock)?;

@@ -1,5 +1,5 @@
 #![cfg(test)]
-//! Host + optional RISC-V guest tests for the Spore 盲盒 Process.
+//! Host + optional RISC-V guest tests for the Spore blindbox Process.
 //!
 //! Default `cargo test` covers policy and filter request framing without an ELF.
 //! Ignored guest tests need `make build`. `make test` also enables the `vm`

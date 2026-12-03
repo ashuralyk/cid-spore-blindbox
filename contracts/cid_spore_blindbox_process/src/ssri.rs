@@ -36,7 +36,7 @@ pub fn batch_handler(
     Ok(output)
 }
 
-/// Filter 只看 Intention 自身。不调用 HostQuery，不因盒子 spent 给出 4–7。
+/// Filter only inspects the Intention itself. It does not call HostQuery and does not return 4–7 because a box has been spent.
 pub fn filter_handler(
     _src: &SsriSource,
     _args: SsriArgs,
@@ -166,7 +166,7 @@ pub fn assemble_handler(
     let treasury = packed_script(&treasury_lock())?;
 
     let mut inputs: Vec<CellInput> = raw.inputs().into_iter().collect();
-    // draft 里如果已经花了同一个 OutPoint，再追加一次会变成共识非法的重复输入。
+    // If the same OutPoint is already spent in the draft, appending it again would be a consensus-illegal duplicate input.
     if inputs
         .iter()
         .any(|input| input.previous_output().as_slice() == box_op.as_slice())
@@ -323,7 +323,7 @@ fn packed_script(script: &cid_protocol::Script) -> Result<Script, ProcessError> 
         .build())
 }
 
-/// 与 `CellOutput::occupied_capacity` 相同。分子表头不计入 occupied。
+/// Same as `CellOutput::occupied_capacity`. The molecule table header is not counted in occupied.
 fn occupied_capacity_shannons(output: &CellOutput, data_len: usize) -> u64 {
     let lock = output.lock();
     let type_args_len = output
@@ -333,7 +333,7 @@ fn occupied_capacity_shannons(output: &CellOutput, data_len: usize) -> u64 {
     occupied_shannons(lock.args().raw_data().len(), type_args_len, data_len)
 }
 
-/// draft 没带 Spore 代码 cell 时补上；已经有同一个 outpoint 则不重复插入。
+/// If draft does not include the Spore code cell, add it; if the same outpoint already exists, do not insert it again.
 fn ensure_spore_code_dep(
     deps: ckb_std::ckb_types::packed::CellDepVec,
     type_code_hash: &[u8],
@@ -345,7 +345,7 @@ fn ensure_spore_code_dep(
         let hash: [u8; 32] = op.tx_hash().unpack();
         let index: u32 = op.index().unpack();
         let dep_type: u8 = dep.dep_type().into();
-        // 同一个 outpoint 若被标成 dep_group，代码仍然加载不到，不能当成已经插入。
+        // If the same outpoint is marked as dep_group, the code still cannot be loaded and must not be treated as already inserted.
         hash == wanted.tx_hash && index == wanted.index && dep_type == 0
     });
     if !present {
